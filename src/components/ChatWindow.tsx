@@ -1,0 +1,306 @@
+import { useEffect, useRef, useState } from 'react'
+import type { Message, ApiConfig, ToolStatus, ToolProposal } from '../types'
+import { getMessages, startTurn, sendDecision, cancelRun } from '../api'
+
+const PAGE_SIZE = 50
+
+interface Props {
+  chatId: string
+  config: ApiConfig
+  onRename: (title: string) => void
+}
+
+export function ChatWindow({ chatId, config, onRename }: Props) {
+  const [messages, setMessages] = useState<Message[]>([])
+  const [msgPage, setMsgPage] = useState(1)
+  const [msgTotal, setMsgTotal] = useState(0)
+  const [input, setInput] = useState('')
+  const [streaming, setStreaming] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [streamingContent, setStreamingContent] = useState('')
+  const [toolStatuses, setToolStatuses] = useState<ToolStatus[]>([])
+  const [pendingTool, setPendingTool] = useState<ToolProposal | null>(null)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const bottomRef = useRef<HTMLDivElement>(null)
+  const abortRef = useRef<AbortController | null>(null)
+  const renamedRef = useRef(false)
+  const pinBottomRef = useRef(true)
+
+  useEffect(() => {
+    let cancelled = false
+    setLoading(true)
+    setMessages([])
+    setMsgPage(1)
+    setMsgTotal(0)
+    setError(null)
+    renamedRef.current = false
+    pinBottomRef.current = true
+
+    getMessages(config, chatId, { page: 1, limit: PAGE_SIZE, order: 'desc' })
+      .then((result) => {
+        if (cancelled) return
+        setMessages([...result.items].reverse())
+        setMsgTotal(result.total)
+        setMsgPage(1)
+      })
+      .catch((err) => { if (!cancelled) setError((err as Error).message) })
+      .finally(() => { if (!cancelled) setLoading(false) })
+
+    return () => { cancelled = true }
+  }, [chatId, config])
+
+  useEffect(() => {
+    if (pinBottomRef.current) {
+      bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
+    }
+  }, [messages, streamingContent, toolStatuses.length])
+
+  async function loadOlderMessages() {
+    if (loadingMore || messages.length >= msgTotal) return
+    const nextPage = msgPage + 1
+    const el = scrollRef.current
+    const prevScrollHeight = el?.scrollHeight ?? 0
+    setLoadingMore(true)
+    pinBottomRef.current = false
+    try {
+      const result = await getMessages(config, chatId, { page: nextPage, limit: PAGE_SIZE, order: 'desc' })
+      setMessages((prev) => [...[...result.items].reverse(), ...prev])
+      setMsgPage(nextPage)
+      setMsgTotal(result.total)
+      requestAnimationFrame(() => {
+        if (el) el.scrollTop = el.scrollHeight - prevScrollHeight
+      })
+    } catch (err) {
+      setError((err as Error).message)
+    } finally {
+      setLoadingMore(false)
+    }
+  }
+
+  function handleScroll(e: React.UIEvent<HTMLDivElement>) {
+    if (e.currentTarget.scrollTop === 0 && !loadingMore && messages.length < msgTotal) {
+      loadOlderMessages()
+    }
+  }
+
+  function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault()
+      submit()
+    }
+  }
+
+  function submit() {
+    const text = input.trim()
+    if (!text || streaming) return
+
+    setError(null)
+    setInput('')
+    setStreamingContent('')
+    setToolStatuses([])
+    pinBottomRef.current = true
+
+    const userMsg: Message = {
+      id: `user-${Date.now()}`,
+      role: 'user',
+      content: text,
+      tool_name: null,
+      timestamp: new Date().toISOString(),
+    }
+    setMessages((prev) => [...prev, userMsg])
+    setStreaming(true)
+
+    if (!renamedRef.current) {
+      renamedRef.current = true
+      onRename(text.slice(0, 60))
+    }
+
+    const controller = new AbortController()
+    abortRef.current = controller
+
+    startTurn(
+      config,
+      chatId,
+      text,
+      {
+        onToken(delta) {
+          setStreamingContent((prev) => prev + delta)
+        },
+        onToolExecuting(tool) {
+          setToolStatuses((prev) => [...prev, { tool, status: 'executing' }])
+        },
+        onToolResult(tool, duration) {
+          setToolStatuses((prev) =>
+            prev.map((t) =>
+              t.tool === tool && t.status === 'executing'
+                ? { ...t, status: 'done', duration }
+                : t,
+            ),
+          )
+        },
+        onToolProposed(tool, description, args) {
+          setPendingTool({ tool, description, args })
+        },
+        onApprovalResponded(_action) {
+          setPendingTool(null)
+        },
+        onDone(output) {
+          if (output) {
+            const assistantMsg: Message = {
+              id: `assistant-${Date.now()}`,
+              role: 'assistant',
+              content: output,
+              tool_name: null,
+              timestamp: new Date().toISOString(),
+            }
+            setMessages((prev) => [...prev, assistantMsg])
+          }
+          setStreamingContent('')
+          setToolStatuses([])
+          setStreaming(false)
+          setPendingTool(null)
+          abortRef.current = null
+        },
+        onError(err) {
+          setError(err.message)
+          setStreamingContent('')
+          setToolStatuses([])
+          setStreaming(false)
+          setPendingTool(null)
+          abortRef.current = null
+        },
+      },
+      controller.signal,
+    )
+  }
+
+  async function handleStop() {
+    try { await cancelRun(config, chatId) } catch { /* already gone */ }
+    abortRef.current?.abort()
+    abortRef.current = null
+    setStreamingContent('')
+    setToolStatuses([])
+    setStreaming(false)
+    setPendingTool(null)
+  }
+
+  async function handleDecision(action: 'approve' | 'reject') {
+    if (!pendingTool) return
+    setPendingTool(null)
+    try {
+      await sendDecision(config, chatId, action)
+    } catch (err) {
+      setError((err as Error).message)
+    }
+  }
+
+  return (
+    <div className="chat-window">
+      <div className="messages" ref={scrollRef} onScroll={handleScroll}>
+        {loadingMore && <div className="loading-hint">Loading…</div>}
+        {loading && <div className="loading-hint">Loading messages…</div>}
+        {!loading && messages.length === 0 && !streaming && (
+          <div className="welcome">
+            <h2>Start a conversation</h2>
+            <p>Type a message below to begin.</p>
+          </div>
+        )}
+
+        {messages.map((msg) => (
+          <div key={msg.id} className={`message ${msg.role}`}>
+            <div className="message-role">{msg.role === 'user' ? 'You' : 'Assistant'}</div>
+            <div className="message-content">{msg.content}</div>
+          </div>
+        ))}
+
+        {streaming && (
+          <>
+            {toolStatuses.length > 0 && (
+              <div className="tool-activity">
+                {toolStatuses.map((t, i) => (
+                  <div key={i} className={`tool-status ${t.status}`}>
+                    <span className="tool-icon">{t.status === 'executing' ? '⚙' : '✓'}</span>
+                    <span className="tool-name">{t.tool}</span>
+                    {t.duration !== undefined && (
+                      <span className="tool-duration">{t.duration.toFixed(2)}s</span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="message assistant">
+              <div className="message-role">Assistant</div>
+              <div className="message-content">
+                {streamingContent || <span className="cursor" />}
+              </div>
+            </div>
+          </>
+        )}
+
+        <div ref={bottomRef} />
+      </div>
+
+      {error && (
+        <div className="error-banner">
+          {error}
+          <button onClick={() => setError(null)}>×</button>
+        </div>
+      )}
+
+      {pendingTool ? (
+        <div className="tool-approval">
+          <div className="tool-approval-info">
+            <span className="tool-approval-icon">⚠</span>
+            <div className="tool-approval-details">
+              <div className="tool-approval-name">
+                Agent wants to run <strong>{pendingTool.tool}</strong>
+              </div>
+              {pendingTool.description && (
+                <div className="tool-approval-description">
+                  <span className="tool-approval-description-label">Description:</span>{' '}
+                  {pendingTool.description}
+                </div>
+              )}
+            </div>
+          </div>
+          <div className="tool-approval-actions">
+            <button className="approve-btn" onClick={() => handleDecision('approve')}>
+              Approve
+            </button>
+            <button className="reject-btn" onClick={() => handleDecision('reject')}>
+              Reject
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="input-area">
+          <textarea
+            className="input-box"
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={handleKeyDown}
+            placeholder="Message… (Enter to send, Shift+Enter for newline)"
+            rows={1}
+            disabled={streaming || loading}
+          />
+          {streaming ? (
+            <button className="send-btn stop" onClick={handleStop} title="Stop">
+              ■
+            </button>
+          ) : (
+            <button
+              className="send-btn"
+              onClick={submit}
+              disabled={!input.trim() || loading}
+              title="Send"
+            >
+              ↑
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
