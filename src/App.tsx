@@ -13,6 +13,7 @@ export default function App() {
   const [page, setPage] = useState(1)
   const [total, setTotal] = useState(0)
   const [activeId, setActiveId] = useState<string | null>(null)
+  const [chatKey, setChatKey] = useState<string | null>(null)
   const [config, setConfig] = useState<ApiConfig>(() => loadConfig())
   const [showConfig, setShowConfig] = useState(false)
   const [loading, setLoading] = useState(false)
@@ -37,24 +38,31 @@ export default function App() {
     fetchChats()
   }, [fetchChats])
 
-  async function handleNewChat() {
-    try {
-      const chat = await createChat(config)
-      setActiveId(chat.id)
-      if (page !== 1) {
-        setPage(1) // triggers re-fetch via effect
-      } else {
-        fetchChats()
-      }
-    } catch (err) {
-      setError((err as Error).message)
-    }
+  function handleNewChat() {
+    setChatKey('__new__')
+    setActiveId('__new__')
+  }
+
+  function handleSelectChat(id: string) {
+    setChatKey(id)
+    setActiveId(id)
+  }
+
+  async function handleFirstMessage(text: string): Promise<string> {
+    const chat = await createChat(config, text.slice(0, 60))
+    setActiveId(chat.id)
+    if (page !== 1) setPage(1)
+    else fetchChats()
+    return chat.id
   }
 
   async function handleDeleteChat(id: string) {
     try {
       await deleteChat(config, id)
-      if (activeId === id) setActiveId(null)
+      if (activeId === id) {
+        setActiveId(null)
+        setChatKey(null)
+      }
       fetchChats()
     } catch (err) {
       setError((err as Error).message)
@@ -77,6 +85,7 @@ export default function App() {
     saveConfig(cfg)
     if (cfg.sessionToken !== config.sessionToken) {
       setActiveId(null)
+      setChatKey(null)
       setChats([])
       setPage(1)
       setTotal(0)
@@ -86,6 +95,7 @@ export default function App() {
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
   const missingConfig = !config.sessionToken
   const activeChat = chats.find((c) => c.id === activeId) ?? null
+  const chatId = activeId === '__new__' ? null : activeId
 
   return (
     <div className="app">
@@ -95,7 +105,7 @@ export default function App() {
         loading={loading}
         page={page}
         totalPages={totalPages}
-        onSelectChat={setActiveId}
+        onSelectChat={handleSelectChat}
         onNewChat={handleNewChat}
         onDeleteChat={handleDeleteChat}
         onPageChange={setPage}
@@ -121,12 +131,13 @@ export default function App() {
         </header>
 
         <div className="main-content">
-          {activeChat ? (
+          {chatKey !== null ? (
             <ChatWindow
-              key={activeChat.id}
-              chatId={activeChat.id}
+              key={chatKey}
+              chatId={chatId}
               config={config}
-              onRename={(title) => handleRenameChat(activeChat.id, title)}
+              onRename={(title) => activeChat && handleRenameChat(activeChat.id, title)}
+              onFirstMessage={chatKey === '__new__' ? handleFirstMessage : undefined}
             />
           ) : (
             <div className="no-chat">

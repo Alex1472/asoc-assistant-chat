@@ -5,12 +5,13 @@ import { getMessages, startTurn, sendDecision, cancelRun } from '../api'
 const PAGE_SIZE = 50
 
 interface Props {
-  chatId: string
+  chatId: string | null
   config: ApiConfig
   onRename: (title: string) => void
+  onFirstMessage?: (text: string) => Promise<string>
 }
 
-export function ChatWindow({ chatId, config, onRename }: Props) {
+export function ChatWindow({ chatId, config, onRename, onFirstMessage }: Props) {
   const [messages, setMessages] = useState<Message[]>([])
   const [msgPage, setMsgPage] = useState(1)
   const [msgTotal, setMsgTotal] = useState(0)
@@ -27,8 +28,22 @@ export function ChatWindow({ chatId, config, onRename }: Props) {
   const abortRef = useRef<AbortController | null>(null)
   const renamedRef = useRef(false)
   const pinBottomRef = useRef(true)
+  const selfCreatedRef = useRef(false)
+  const resolvedChatIdRef = useRef<string | null>(chatId)
 
   useEffect(() => {
+    resolvedChatIdRef.current = chatId
+
+    if (chatId === null) {
+      setLoading(false)
+      return
+    }
+
+    if (selfCreatedRef.current) {
+      selfCreatedRef.current = false
+      return
+    }
+
     let cancelled = false
     setLoading(true)
     setMessages([])
@@ -58,14 +73,14 @@ export function ChatWindow({ chatId, config, onRename }: Props) {
   }, [messages, streamingContent, toolStatuses.length])
 
   async function loadOlderMessages() {
-    if (loadingMore || messages.length >= msgTotal) return
+    if (loadingMore || messages.length >= msgTotal || resolvedChatIdRef.current === null) return
     const nextPage = msgPage + 1
     const el = scrollRef.current
     const prevScrollHeight = el?.scrollHeight ?? 0
     setLoadingMore(true)
     pinBottomRef.current = false
     try {
-      const result = await getMessages(config, chatId, { page: nextPage, limit: PAGE_SIZE, order: 'desc' })
+      const result = await getMessages(config, resolvedChatIdRef.current, { page: nextPage, limit: PAGE_SIZE, order: 'desc' })
       setMessages((prev) => [...[...result.items].reverse(), ...prev])
       setMsgPage(nextPage)
       setMsgTotal(result.total)
@@ -92,7 +107,7 @@ export function ChatWindow({ chatId, config, onRename }: Props) {
     }
   }
 
-  function submit() {
+  async function submit() {
     const text = input.trim()
     if (!text || streaming) return
 
@@ -112,17 +127,34 @@ export function ChatWindow({ chatId, config, onRename }: Props) {
     setMessages((prev) => [...prev, userMsg])
     setStreaming(true)
 
-    if (!renamedRef.current) {
+    if (resolvedChatIdRef.current === null) {
+      if (!onFirstMessage) {
+        setStreaming(false)
+        return
+      }
+      selfCreatedRef.current = true
+      try {
+        resolvedChatIdRef.current = await onFirstMessage(text)
+        renamedRef.current = true
+      } catch (err) {
+        selfCreatedRef.current = false
+        setError((err as Error).message)
+        setStreaming(false)
+        return
+      }
+    } else if (!renamedRef.current) {
       renamedRef.current = true
       onRename(text.slice(0, 60))
     }
+
+    const activeChatId = resolvedChatIdRef.current
 
     const controller = new AbortController()
     abortRef.current = controller
 
     startTurn(
       config,
-      chatId,
+      activeChatId,
       text,
       {
         onToken(delta) {
@@ -177,7 +209,9 @@ export function ChatWindow({ chatId, config, onRename }: Props) {
   }
 
   async function handleStop() {
-    try { await cancelRun(config, chatId) } catch { /* already gone */ }
+    if (resolvedChatIdRef.current) {
+      try { await cancelRun(config, resolvedChatIdRef.current) } catch { /* already gone */ }
+    }
     abortRef.current?.abort()
     abortRef.current = null
     setStreamingContent('')
@@ -190,7 +224,7 @@ export function ChatWindow({ chatId, config, onRename }: Props) {
     if (!pendingTool) return
     setPendingTool(null)
     try {
-      await sendDecision(config, chatId, action)
+      await sendDecision(config, resolvedChatIdRef.current!, action)
     } catch (err) {
       setError((err as Error).message)
     }
