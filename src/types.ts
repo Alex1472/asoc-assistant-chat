@@ -2,7 +2,6 @@ export interface Chat {
   id: string
   title: string
   created_at: string | null
-  message_count: number
   last_message_at: string | null
 }
 
@@ -18,6 +17,7 @@ export interface Message {
   content: string
   tool_name: string | null
   timestamp: string
+  server_id?: number
 }
 
 export interface MessagePage {

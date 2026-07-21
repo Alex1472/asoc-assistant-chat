@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Message, ApiConfig, ToolStatus, ToolProposal } from '../types'
-import { getMessages, startTurn, sendDecision, cancelRun } from '../api'
+import { getMessages, startTurn, retryTurn, sendDecision, cancelRun } from '../api'
 
 const PAGE_SIZE = 50
 
@@ -152,56 +152,92 @@ export function ChatWindow({ chatId, config, onRename, onFirstMessage }: Props) 
     const controller = new AbortController()
     abortRef.current = controller
 
-    startTurn(
+    startTurn(config, activeChatId, text, makeTurnCallbacks(userMsg.id), controller.signal)
+  }
+
+  function makeTurnCallbacks(pendingUserMsgId?: string) {
+    return {
+      onUserMessageSaved(id: number) {
+        if (!pendingUserMsgId) return
+        setMessages((prev) =>
+          prev.map((m) => m.id === pendingUserMsgId ? { ...m, server_id: id } : m),
+        )
+      },
+      onToken(delta: string) {
+        setStreamingContent((prev) => prev + delta)
+      },
+      onToolExecuting(tool: string) {
+        setToolStatuses((prev) => [...prev, { tool, status: 'executing' }])
+      },
+      onToolResult(tool: string, duration: number) {
+        setToolStatuses((prev) =>
+          prev.map((t) =>
+            t.tool === tool && t.status === 'executing'
+              ? { ...t, status: 'done', duration }
+              : t,
+          ),
+        )
+      },
+      onToolProposed(tool: string, description: string, args: Record<string, unknown>) {
+        setPendingTool({ tool, description, args })
+      },
+      onApprovalResponded(_action: string) {
+        setPendingTool(null)
+      },
+      onDone(output: string) {
+        if (output) {
+          setMessages((prev) => [...prev, {
+            id: `assistant-${Date.now()}`,
+            role: 'assistant' as const,
+            content: output,
+            tool_name: null,
+            timestamp: new Date().toISOString(),
+          }])
+        }
+        setStreamingContent('')
+        setToolStatuses([])
+        setStreaming(false)
+        setPendingTool(null)
+        abortRef.current = null
+      },
+      onError(err: Error) {
+        setError(err.message)
+        setStreamingContent('')
+        setToolStatuses([])
+        setStreaming(false)
+        setPendingTool(null)
+        abortRef.current = null
+      },
+    }
+  }
+
+  function handleRetry(msg: Message) {
+    if (!msg.server_id || streaming || resolvedChatIdRef.current === null) return
+
+    setMessages((prev) => prev.slice(0, prev.findIndex((m) => m.id === msg.id)))
+    setStreamingContent('')
+    setToolStatuses([])
+    setError(null)
+    setPendingTool(null)
+    pinBottomRef.current = true
+    setStreaming(true)
+
+    const controller = new AbortController()
+    abortRef.current = controller
+
+    const placeholderId = `user-retry-${Date.now()}`
+    retryTurn(
       config,
-      activeChatId,
-      text,
+      resolvedChatIdRef.current,
+      msg.server_id,
       {
-        onToken(delta) {
-          setStreamingContent((prev) => prev + delta)
-        },
-        onToolExecuting(tool) {
-          setToolStatuses((prev) => [...prev, { tool, status: 'executing' }])
-        },
-        onToolResult(tool, duration) {
-          setToolStatuses((prev) =>
-            prev.map((t) =>
-              t.tool === tool && t.status === 'executing'
-                ? { ...t, status: 'done', duration }
-                : t,
-            ),
-          )
-        },
-        onToolProposed(tool, description, args) {
-          setPendingTool({ tool, description, args })
-        },
-        onApprovalResponded(_action) {
-          setPendingTool(null)
-        },
-        onDone(output) {
-          if (output) {
-            const assistantMsg: Message = {
-              id: `assistant-${Date.now()}`,
-              role: 'assistant',
-              content: output,
-              tool_name: null,
-              timestamp: new Date().toISOString(),
-            }
-            setMessages((prev) => [...prev, assistantMsg])
-          }
-          setStreamingContent('')
-          setToolStatuses([])
-          setStreaming(false)
-          setPendingTool(null)
-          abortRef.current = null
-        },
-        onError(err) {
-          setError(err.message)
-          setStreamingContent('')
-          setToolStatuses([])
-          setStreaming(false)
-          setPendingTool(null)
-          abortRef.current = null
+        ...makeTurnCallbacks(placeholderId),
+        onUserMessageSaved(id: number) {
+          setMessages((prev) => {
+            const existing = prev.find((m) => m.id === placeholderId)
+            if (existing) return prev.map((m) => m.id === placeholderId ? { ...m, server_id: id } : m)
+            return [...prev, { ...msg, id: placeholderId, server_id: id }]
+          })
         },
       },
       controller.signal,
@@ -244,7 +280,18 @@ export function ChatWindow({ chatId, config, onRename, onFirstMessage }: Props) 
 
         {messages.map((msg) => (
           <div key={msg.id} className={`message ${msg.role}`}>
-            <div className="message-role">{msg.role === 'user' ? 'You' : 'Assistant'}</div>
+            <div className="message-role">
+              {msg.role === 'user' ? 'You' : 'Assistant'}
+              {msg.role === 'user' && msg.server_id && !streaming && (
+                <button
+                  className="retry-btn"
+                  onClick={() => handleRetry(msg)}
+                  title="Regenerate from here"
+                >
+                  ↩
+                </button>
+              )}
+            </div>
             <div className="message-content">{msg.content}</div>
           </div>
         ))}

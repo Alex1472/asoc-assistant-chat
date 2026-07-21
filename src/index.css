@@ -370,6 +370,27 @@ html, body, #root {
   color: #8b83f7;
 }
 
+.retry-btn {
+  display: none;
+  margin-left: 8px;
+  background: none;
+  border: none;
+  color: #8b83f7;
+  font-size: 13px;
+  cursor: pointer;
+  padding: 0 2px;
+  opacity: 0.7;
+  vertical-align: middle;
+}
+
+.retry-btn:hover {
+  opacity: 1;
+}
+
+.message.user:hover .retry-btn {
+  display: inline;
+}
+
 .message-content {
   white-space: pre-wrap;
   word-break: break-word;

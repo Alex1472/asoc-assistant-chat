@@ -22,7 +22,7 @@ async function checkResponse(res: Response): Promise<void> {
 export interface ListChatsParams {
   page?: number
   limit?: number
-  sort?: 'last_message_at' | 'started_at' | 'title' | 'message_count'
+  sort?: 'last_message_at' | 'started_at' | 'title'
   order?: 'asc' | 'desc'
 }
 
@@ -40,7 +40,6 @@ export async function listChats(config: ApiConfig, params: ListChatsParams = {})
     id: c.id as string,
     title: (c.title as string) ?? 'New chat',
     created_at: (c.created_at as string | null) ?? null,
-    message_count: (c.message_count as number) ?? 0,
     last_message_at: (c.last_message_at as string | null) ?? null,
   }))
   return { total: (data.total as number) ?? 0, page: (data.page as number) ?? 1, items }
@@ -58,7 +57,6 @@ export async function createChat(config: ApiConfig, title?: string): Promise<Cha
     id: data.id,
     title: data.title ?? 'New chat',
     created_at: data.created_at ?? new Date().toISOString(),
-    message_count: 0,
     last_message_at: null,
   }
 }
@@ -117,6 +115,7 @@ export async function getMessages(
       content: (m.content ?? '') as string,
       tool_name: (m.tool_name ?? null) as string | null,
       timestamp: (m.created_at ?? '') as string,
+      server_id: m.id != null ? (m.id as number) : undefined,
     })),
   }
 }
@@ -125,6 +124,7 @@ export async function getMessages(
 
 export interface TurnCallbacks {
   onRunStarted?: () => void
+  onUserMessageSaved?: (id: number) => void
   onToken: (delta: string) => void
   onToolExecuting?: (tool: string) => void
   onToolResult?: (tool: string, duration: number) => void
@@ -134,40 +134,7 @@ export interface TurnCallbacks {
   onError: (err: Error) => void
 }
 
-export async function startTurn(
-  config: ApiConfig,
-  chatId: string,
-  userMessage: string,
-  callbacks: TurnCallbacks,
-  signal?: AbortSignal,
-): Promise<void> {
-  let response: Response
-  try {
-    response = await fetch(`${config.baseUrl}/turn`, {
-      method: 'POST',
-      headers: makeHeaders(config),
-      body: JSON.stringify({
-        chat_id: chatId,
-        user_message: userMessage,
-      }),
-      signal,
-    })
-  } catch (err) {
-    if ((err as Error).name === 'AbortError') return
-    callbacks.onError(err instanceof Error ? err : new Error(String(err)))
-    return
-  }
-
-  if (!response.ok) {
-    let msg = response.statusText
-    try {
-      const data = await response.json()
-      msg = (data.error as string) ?? msg
-    } catch { /* noop */ }
-    callbacks.onError(new Error(`${response.status}: ${msg}`))
-    return
-  }
-
+async function streamSSE(response: Response, callbacks: TurnCallbacks): Promise<void> {
   const reader = response.body?.getReader()
   if (!reader) {
     callbacks.onError(new Error('No response body'))
@@ -188,7 +155,7 @@ export async function startTurn(
 
       for (const line of lines) {
         const trimmed = line.trim()
-        if (!trimmed || trimmed.startsWith(':')) continue  // keepalive comment
+        if (!trimmed || trimmed.startsWith(':')) continue
         if (!trimmed.startsWith('data: ')) continue
 
         let event: Record<string, unknown>
@@ -201,6 +168,9 @@ export async function startTurn(
         switch (event.event) {
           case 'run_started':
             callbacks.onRunStarted?.()
+            break
+          case 'user_message_saved':
+            callbacks.onUserMessageSaved?.(event.id as number)
             break
           case 'token':
             callbacks.onToken((event.delta as string) ?? '')
@@ -237,6 +207,68 @@ export async function startTurn(
   } finally {
     reader.releaseLock()
   }
+}
+
+export async function startTurn(
+  config: ApiConfig,
+  chatId: string,
+  userMessage: string,
+  callbacks: TurnCallbacks,
+  signal?: AbortSignal,
+): Promise<void> {
+  let response: Response
+  try {
+    response = await fetch(`${config.baseUrl}/turn`, {
+      method: 'POST',
+      headers: makeHeaders(config),
+      body: JSON.stringify({ chat_id: chatId, user_message: userMessage }),
+      signal,
+    })
+  } catch (err) {
+    if ((err as Error).name === 'AbortError') return
+    callbacks.onError(err instanceof Error ? err : new Error(String(err)))
+    return
+  }
+
+  if (!response.ok) {
+    let msg = response.statusText
+    try { const data = await response.json(); msg = (data.error as string) ?? msg } catch { /* noop */ }
+    callbacks.onError(new Error(`${response.status}: ${msg}`))
+    return
+  }
+
+  await streamSSE(response, callbacks)
+}
+
+export async function retryTurn(
+  config: ApiConfig,
+  chatId: string,
+  messageId: number,
+  callbacks: TurnCallbacks,
+  signal?: AbortSignal,
+): Promise<void> {
+  let response: Response
+  try {
+    response = await fetch(`${config.baseUrl}/retry`, {
+      method: 'POST',
+      headers: makeHeaders(config),
+      body: JSON.stringify({ chat_id: chatId, message_id: messageId }),
+      signal,
+    })
+  } catch (err) {
+    if ((err as Error).name === 'AbortError') return
+    callbacks.onError(err instanceof Error ? err : new Error(String(err)))
+    return
+  }
+
+  if (!response.ok) {
+    let msg = response.statusText
+    try { const data = await response.json(); msg = (data.error as string) ?? msg } catch { /* noop */ }
+    callbacks.onError(new Error(`${response.status}: ${msg}`))
+    return
+  }
+
+  await streamSSE(response, callbacks)
 }
 
 // ─── Decision ────────────────────────────────────────────────────────────────

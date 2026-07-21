@@ -45,9 +45,6 @@ export function Sidebar({
           >
             <div className="chat-item-body">
               <span className="chat-item-title">{chat.title || 'Untitled'}</span>
-              {chat.message_count > 0 && (
-                <span className="chat-item-preview">{chat.message_count} messages</span>
-              )}
             </div>
             <button
               className="delete-btn"
